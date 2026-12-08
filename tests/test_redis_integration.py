@@ -1,6 +1,7 @@
 """Real Redis integration tests; skipped when PROJECT_REDIS_URL is not configured."""
 
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
 import os
 from uuid import uuid4
 
@@ -78,3 +79,31 @@ def test_redis_quota_limit_is_atomic_across_instances(redis_client):
         outcomes = list(pool.map(record, range(12)))
     assert sum(value is not None for value in outcomes) == 4
     assert monitors[0].used(provider) == 4
+
+
+def _claim_in_child_process(redis_url, operation, key, owner_token, output):
+    from redis import Redis
+    from ai_provider_gateway.adapters.redis_adapter import RedisIdempotencyStore
+
+    store = RedisIdempotencyStore(Redis.from_url(redis_url, decode_responses=True))
+    output.put(store.claim(operation, key, owner_token))
+
+
+def test_redis_idempotency_claim_is_atomic_across_processes(redis_client):
+    url = os.environ["PROJECT_REDIS_URL"]
+    operation, key = "process-test", uuid4().hex
+    context = get_context("spawn")
+    output = context.Queue()
+    processes = [
+        context.Process(
+            target=_claim_in_child_process,
+            args=(url, operation, key, f"owner-{index}", output),
+        )
+        for index in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=15)
+    assert all(process.exitcode == 0 for process in processes)
+    assert sorted([output.get(timeout=3), output.get(timeout=3)]) == [False, True]
