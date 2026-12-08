@@ -24,6 +24,6 @@ def test_registered_consumer_task_runs_through_redis_broker():
     def echo(payload):
         return payload
 
-    with start_worker(app, pool="solo", concurrency=1, perform_ping_check=False):
+    with start_worker(app, pool="prefork", concurrency=1, perform_ping_check=False):
         result = publish_task(app, task_name, {"value": "worker-result"})
         assert result.get(timeout=15) == {"value": "worker-result"}
