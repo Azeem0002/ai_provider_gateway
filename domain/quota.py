@@ -1,19 +1,4 @@
-"""Small in-process quota and rate controls for external provider adapters.
-
-Analogy: a turnstile at an amusement park. SlidingWindowRateLimiter is the
-turnstile that lets only N people through per minute; QuotaMonitor is the
-counter that tracks how many rode today. Both are per-process (single
-whiteboard), so they do not enforce limits across multiple workers — use Redis
-for that.
-
-Layers touched:
-- Boundary: none
-- Validation: limit/window positivity
-- Orchestration: none
-- Core: none
-- Persistence: in-memory (thread-locked)
-- External / OS: monotonic clock
-"""
+"""Local quota primitives and their shared exception contracts."""
 
 from __future__ import annotations
 
@@ -26,8 +11,12 @@ class RateLimitExceeded(RuntimeError):
     """Raised when a provider's configured request rate is exhausted."""
 
 
+class QuotaExceeded(RuntimeError):
+    """Raised when a provider's configured usage budget is exhausted."""
+
+
 class SlidingWindowRateLimiter:
-    """Bound calls per provider over a rolling time window."""
+    """Thread-safe, process-local rolling-window limiter for development."""
 
     def __init__(self) -> None:
         self._calls: dict[str, deque[float]] = defaultdict(deque)
@@ -52,17 +41,22 @@ class SlidingWindowRateLimiter:
 
 
 class QuotaMonitor:
-    """Track local provider usage against optional configured request budgets."""
+    """Thread-safe process-local usage counter with optional atomic limit."""
 
     def __init__(self) -> None:
         self._used: dict[str, int] = defaultdict(int)
         self._lock = Lock()
 
-    def record(self, provider: str, amount: int = 1) -> int:
+    def record(self, provider: str, amount: int = 1, *, limit: int | None = None) -> int:
         if amount < 0:
             raise ValueError("amount cannot be negative")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
         with self._lock:
-            self._used[provider] += amount
+            current = self._used[provider]
+            if limit is not None and current + amount > limit:
+                raise QuotaExceeded(f"usage quota exceeded for provider {provider}")
+            self._used[provider] = current + amount
             return self._used[provider]
 
     def used(self, provider: str) -> int:
