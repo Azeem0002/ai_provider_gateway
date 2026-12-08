@@ -34,6 +34,7 @@ For SoloPilot, the gateway is a provider dependency. SoloPilot's orchestration l
 - Capability dispatch: `application/director.py`
 - Consumer-facing handoff: `adapters/interface_adapter.py`
 - Local quota primitives: `domain/quota.py`
+- Pure capability and quota input rules: `domain/validation.py`
 - Redis reliability bindings: `adapters/redis_adapter.py`
 - Idempotency contract: `adapters/idempotency_adapter.py`
 

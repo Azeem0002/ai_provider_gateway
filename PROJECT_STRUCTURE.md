@@ -33,6 +33,7 @@ consumer capability
 - `adapters/ai_adapter.py`: provider settings, readiness, selection and generic OpenAI-compatible operations. No consumer product imports.
 - `application/director.py`: generic provider dispatch, alternate-provider attempts, cache and fallback boundaries.
 - `domain/quota.py`: process-local rate and usage primitives for development.
+- `domain/validation.py`: validates capability request fields and quota/rate bounds before dispatch.
 - `adapters/redis_adapter.py`: shared cache, atomic idempotency, distributed rate limits and quota accounting.
 - `adapters/idempotency_adapter.py`: local atomic claim/complete/release contract and store factory.
 - `adapters/celery_adapter.py` and `queue_adapter.py`: optional task/event publishing only.

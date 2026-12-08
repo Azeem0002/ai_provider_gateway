@@ -11,6 +11,7 @@ from ..adapters.settings_adapter import get_gateway_settings
 from ..adapters.cache_adapter import CacheAdapter, create_cache_adapter
 from ..adapters.retry_adapter import retry_transient
 from ..domain.quota import QuotaExceeded, QuotaMonitor, RateLimitExceeded, SlidingWindowRateLimiter
+from ..domain.validation import validate_capability_request
 
 T = TypeVar("T")
 
@@ -65,12 +66,14 @@ def request_capability(
     Unexpected programming/configuration errors intentionally propagate. Only
     known provider, transport, quota and cache-backend failures are recovered.
     """
-    if not request.bot.strip() or not request.capability.strip() or not request.prompt.strip():
-        raise ValueError("bot, capability and prompt are required")
-    if request.cache_ttl_seconds < 1 or request.rate_limit < 1:
-        raise ValueError("cache TTL and rate limit must be positive")
-    if request.quota_limit is not None and request.quota_limit < 1:
-        raise ValueError("quota_limit must be positive")
+    validate_capability_request(
+        bot=request.bot,
+        capability=request.capability,
+        prompt=request.prompt,
+        cache_ttl_seconds=request.cache_ttl_seconds,
+        rate_limit=request.rate_limit,
+        quota_limit=request.quota_limit,
+    )
 
     store = cache or create_cache_adapter()
     digest = sha256(request.prompt.encode("utf-8")).hexdigest()

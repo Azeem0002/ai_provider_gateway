@@ -6,6 +6,12 @@ from collections import defaultdict, deque
 from threading import Lock
 from time import monotonic
 
+from .validation import (
+    validate_quota_record,
+    validate_rate_window,
+    validate_remaining_limit,
+)
+
 
 class RateLimitExceeded(RuntimeError):
     """Raised when a provider's configured request rate is exhausted."""
@@ -23,8 +29,7 @@ class SlidingWindowRateLimiter:
         self._lock = Lock()
 
     def allow(self, provider: str, *, limit: int, window_seconds: float = 60.0) -> bool:
-        if limit < 1 or window_seconds <= 0:
-            raise ValueError("limit and window_seconds must be positive")
+        validate_rate_window(limit=limit, window_seconds=window_seconds)
         now = monotonic()
         with self._lock:
             calls = self._calls[provider]
@@ -48,10 +53,7 @@ class QuotaMonitor:
         self._lock = Lock()
 
     def record(self, provider: str, amount: int = 1, *, limit: int | None = None) -> int:
-        if amount < 0:
-            raise ValueError("amount cannot be negative")
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be positive")
+        validate_quota_record(amount=amount, limit=limit)
         with self._lock:
             current = self._used[provider]
             if limit is not None and current + amount > limit:
@@ -64,8 +66,7 @@ class QuotaMonitor:
             return self._used[provider]
 
     def remaining(self, provider: str, limit: int) -> int:
-        if limit < 0:
-            raise ValueError("limit cannot be negative")
+        validate_remaining_limit(limit)
         return max(0, limit - self.used(provider))
 
     def reset(self, provider: str) -> None:
