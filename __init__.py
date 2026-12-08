@@ -1,8 +1,4 @@
-"""AI provider gateway and reusable reliability adapters for project_rm products.
-
-AI/provider exports are loaded on first access so consumers of unrelated
-submodules, such as the shared HTTP security primitives, do not load Adbot.
-"""
+"""AI provider gateway and reusable reliability adapters."""
 
 from __future__ import annotations
 
@@ -10,13 +6,13 @@ from importlib import import_module
 from typing import Any
 
 __all__ = [
-    "generate_campaign_creatives",
     "classify_allowed_text",
     "provider_api_key",
     "provider_base_url",
     "provider_name",
     "is_provider_ready",
     "select_ai_provider",
+    "build_provider_payload",
 ]
 
 

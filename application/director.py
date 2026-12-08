@@ -1,18 +1,4 @@
-"""Central capability dispatch with caching and safe local fallbacks.
-
-Analogy: a dispatcher at a delivery company. It checks the cache (warehouse
-shelf) first; on a miss it tries the primary courier (provider), then backup
-couriers (alternates), and finally falls back to a local driver (local_fallback)
-so the customer always gets an answer.
-
-Layers touched:
-- Boundary: none
-- Validation: request fields
-- Orchestration: cache -> rate limit -> retry -> fallback
-- Core: none
-- Persistence: cache store
-- External / OS: OpenAI SDK
-"""
+"""Capability dispatch with explicit provider, cache and quota failure boundaries."""
 
 from __future__ import annotations
 
@@ -22,17 +8,24 @@ import logging
 from typing import Callable, TypeVar
 
 from ..adapters.settings_adapter import get_gateway_settings
-
 from ..adapters.cache_adapter import CacheAdapter, create_cache_adapter
 from ..adapters.retry_adapter import retry_transient
-from ..domain.quota import QuotaMonitor, SlidingWindowRateLimiter
+from ..domain.quota import QuotaExceeded, QuotaMonitor, RateLimitExceeded, SlidingWindowRateLimiter
 
 T = TypeVar("T")
 
 
+class ProviderCallError(RuntimeError):
+    """A known provider-side failure that may trigger alternate-provider fallback."""
+
+
+class ProviderConfigurationError(RuntimeError):
+    """A missing or invalid provider configuration; do not hide it as provider failure."""
+
+
 @dataclass(frozen=True)
 class CapabilityRequest:
-    """One optional AI request made by a specialized marketing bot."""
+    """One optional AI request made by a consuming capability."""
 
     bot: str
     capability: str
@@ -41,20 +34,23 @@ class CapabilityRequest:
     provider: str = "primary"
     cache_ttl_seconds: int = 900
     rate_limit: int = 30
+    quota_limit: int | None = None
 
 
 _logger = logging.getLogger(__name__)
-_rate_limiter = SlidingWindowRateLimiter()
-_quota_monitor = QuotaMonitor()
 
 
-# =============================================================================
-# LIVE VERTICAL SLICES — ordered by PROJECT_STRUCTURE.md priority
-# Shared request/cache/rate-limit helpers are initialized above. The first two
-# slices enter request_capability: dispatch/fallback, then cache and limits.
-# =============================================================================
-# SHARED CONTRACT — provider-backed products request optional capabilities here.
-# STANDALONE — copy only this generic orchestration when the app cannot depend on the shared gateway.
+def _create_reliability_controls():
+    """Use shared Redis controls when configured, local controls otherwise."""
+    if get_gateway_settings().redis_url.strip():
+        from ..adapters.redis_adapter import RedisQuotaMonitor, RedisRateLimiter
+        return RedisRateLimiter(), RedisQuotaMonitor()
+    return SlidingWindowRateLimiter(), QuotaMonitor()
+
+
+_rate_limiter, _quota_monitor = _create_reliability_controls()
+
+
 def request_capability(
     request: CapabilityRequest,
     *,
@@ -64,82 +60,98 @@ def request_capability(
     attempts: int = 3,
     alternate_provider_calls: tuple[tuple[str, Callable[[CapabilityRequest], T]], ...] = (),
 ) -> T:
-    """Request optional AI through the shared layer.
+    """Dispatch to primary/alternate providers, then the consumer's local fallback.
 
-    Cached responses avoid repeated quota use. Provider calls are rate limited,
-    counted, retried only for transient transport errors, and fall back to the
-    bot's own deterministic capability on provider failure.
+    Unexpected programming/configuration errors intentionally propagate. Only
+    known provider, transport, quota and cache-backend failures are recovered.
     """
     if not request.bot.strip() or not request.capability.strip() or not request.prompt.strip():
         raise ValueError("bot, capability and prompt are required")
     if request.cache_ttl_seconds < 1 or request.rate_limit < 1:
         raise ValueError("cache TTL and rate limit must be positive")
+    if request.quota_limit is not None and request.quota_limit < 1:
+        raise ValueError("quota_limit must be positive")
 
     store = cache or create_cache_adapter()
     digest = sha256(request.prompt.encode("utf-8")).hexdigest()
-    cache_key = f"ai-capability:{request.bot}:{request.capability}:{request.provider}:{request.model or 'default'}:{digest}"
+    cache_key = (
+        f"ai-capability:{request.bot}:{request.capability}:{request.provider}:"
+        f"{request.model or 'default'}:{digest}"
+    )
+    from ..adapters.redis_adapter import CacheBackendError
     try:
         cached = store.get(cache_key)
-    # GENERAL RECOVERY BOUNDARY: cache failure must not block a useful provider request.
-    except Exception:
+    except (CacheBackendError, TimeoutError, OSError, ConnectionError) as error:
+        _logger.warning("ai_cache_read_failed", extra={"error_type": type(error).__name__})
         cached = None
     if cached is not None:
         return cached
 
     candidates = ((request.provider, provider_call), *alternate_provider_calls)
+    recoverable = (
+        ProviderCallError, TimeoutError, OSError, ConnectionError,
+        RateLimitExceeded, QuotaExceeded,
+    )
     for provider, call in candidates:
         try:
             _rate_limiter.require(provider, limit=request.rate_limit)
 
             def counted_call() -> T:
-                _quota_monitor.record(provider)
+                _quota_monitor.record(provider, limit=request.quota_limit)
                 return call(request)
 
             result = retry_transient(counted_call, attempts=attempts)
             try:
                 store.set(cache_key, result, request.cache_ttl_seconds)
-            # GENERAL RECOVERY BOUNDARY: cache outage must not discard a successful result.
-            except Exception:
-                # A cache outage must not discard a successful provider result.
-                pass
+            except (CacheBackendError, TimeoutError, OSError, ConnectionError) as error:
+                _logger.warning("ai_cache_write_failed", extra={"error_type": type(error).__name__})
             return result
-        # GENERAL RECOVERY BOUNDARY: try another provider or the local fallback after provider failure.
-        except Exception as error:
+        except recoverable as error:
             _logger.warning(
                 "provider_capability_failed",
-                extra={"bot": request.bot, "capability": request.capability, "provider": provider, "error_type": type(error).__name__},
+                extra={
+                    "bot": request.bot,
+                    "capability": request.capability,
+                    "provider": provider,
+                    "error_type": type(error).__name__,
+                },
             )
-            continue
     return local_fallback()
 
 
-# SHARED CONTRACT — standard OpenAI-compatible text capability with a caller-owned fallback.
-# STANDALONE — copy only when an independent app needs this provider path.
 def request_ai_capability(
     request: CapabilityRequest,
     *,
     local_fallback: Callable[[], str],
     cache: CacheAdapter | None = None,
 ) -> str:
-    """Use the configured shared text model when available, otherwise fallback."""
-    from ...ai_adapter import provider_api_key, provider_base_url, provider_name
+    """Call the configured OpenAI-compatible provider or the consumer fallback."""
+    from ..adapters.ai_adapter import provider_api_key, provider_base_url, provider_name
 
     mode = provider_name()
     if mode not in {"openai", "openai_compatible", "auto"} or not provider_api_key():
         return local_fallback()
 
     def call(configured_request: CapabilityRequest) -> str:
-        from openai import OpenAI
+        try:
+            from openai import OpenAI, OpenAIError
+        except ImportError as error:
+            raise ProviderConfigurationError(
+                "Install the openai extra to use the configured provider"
+            ) from error
 
         settings = get_gateway_settings()
         model = configured_request.model or settings.ai_model
         if not model:
-            raise RuntimeError("PROJECT_AI_MODEL is required for AI generation")
-        client = OpenAI(api_key=provider_api_key(), base_url=provider_base_url())
-        response = client.responses.create(model=model, input=configured_request.prompt)
+            raise ProviderConfigurationError("PROJECT_AI_MODEL is required for AI generation")
+        try:
+            client = OpenAI(api_key=provider_api_key(), base_url=provider_base_url())
+            response = client.responses.create(model=model, input=configured_request.prompt)
+        except OpenAIError as error:
+            raise ProviderCallError("AI provider request failed") from error
         output = response.output_text.strip()
         if not output:
-            raise ValueError("AI provider returned an empty response")
+            raise ProviderCallError("AI provider returned an empty response")
         return output
 
     configured_request = request
@@ -152,17 +164,13 @@ def request_ai_capability(
             provider=mode,
             cache_ttl_seconds=request.cache_ttl_seconds,
             rate_limit=request.rate_limit,
+            quota_limit=request.quota_limit,
         )
     return request_capability(
-        configured_request,
-        provider_call=call,
-        local_fallback=local_fallback,
-        cache=cache,
+        configured_request, provider_call=call, local_fallback=local_fallback, cache=cache
     )
 
 
-# SHARED CONTRACT — process-local usage reporting for gateway callers.
-# STANDALONE — copy only with the matching local quota monitor.
 def quota_used(provider: str = "primary") -> int:
-    """Return this process's observed provider request count."""
+    """Return the configured backend's observed provider request count."""
     return _quota_monitor.used(provider)
