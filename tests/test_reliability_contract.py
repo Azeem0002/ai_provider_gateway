@@ -1,4 +1,5 @@
 import logging
+import time
 
 import pytest
 
@@ -87,7 +88,7 @@ def test_incident_alert_sends_minimal_payload_and_deduplicates(monkeypatch) -> N
 
     monkeypatch.setenv("PROJECT_INCIDENT_ALERT_WEBHOOK", "https://alerts.example/owner")
     monkeypatch.setattr(incident_response_adapter.httpx, "post", capture_request)
-    incident_response_adapter._last_alert_at = 0.0
+    incident_response_adapter._last_alert_at = time.monotonic() - 301
 
     incident_response_adapter.send_incident_alert("test-service", "emergency_lockdown_active")
     incident_response_adapter.send_incident_alert("test-service", "emergency_lockdown_active")
