@@ -62,13 +62,13 @@ class QuotaMonitor:
             self._used[provider] = current + amount
             return self._used[provider]
 
-    def used(self, provider: str) -> int:
+    def get_used(self, provider: str) -> int:
         with self._lock:
             return self._used[provider]
 
-    def remaining(self, provider: str, limit: int) -> int:
+    def get_remaining(self, provider: str, limit: int) -> int:
         validate_remaining_limit(limit)
-        return max(0, limit - self.used(provider))
+        return max(0, limit - self.get_used(provider))
 
     def reset(self, provider: str) -> None:
         with self._lock:
