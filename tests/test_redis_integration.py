@@ -78,7 +78,7 @@ def test_redis_quota_limit_is_atomic_across_instances(redis_client):
     with ThreadPoolExecutor(max_workers=12) as pool:
         outcomes = list(pool.map(record, range(12)))
     assert sum(value is not None for value in outcomes) == 4
-    assert monitors[0].used(provider) == 4
+    assert monitors[0].get_used(provider) == 4
 
 
 def _claim_in_child_process(redis_url, operation, key, owner_token, output):
