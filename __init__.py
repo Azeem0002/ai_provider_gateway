@@ -7,9 +7,9 @@ from typing import Any
 
 __all__ = [
     "classify_allowed_text",
-    "provider_api_key",
-    "provider_base_url",
-    "provider_name",
+    "get_provider_api_key",
+    "get_provider_base_url",
+    "get_provider_name",
     "is_provider_ready",
     "select_ai_provider",
     "build_provider_payload",
