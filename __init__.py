@@ -13,13 +13,22 @@ __all__ = [
     "is_provider_ready",
     "select_ai_provider",
     "build_provider_payload",
+    "CapabilityRequest",
+    "ProviderCallError",
+    "ProviderConfigurationError",
+    "request_capability",
+    "request_ai_capability",
+    "quota_used",
 ]
 
 
 def __getattr__(name: str) -> Any:
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = import_module(".adapters.ai_adapter", __name__)
+    if name in {"CapabilityRequest", "ProviderCallError", "ProviderConfigurationError", "request_capability", "request_ai_capability", "quota_used"}:
+        module = import_module(".application.director", __name__)
+    else:
+        module = import_module(".adapters.ai_adapter", __name__)
     value = getattr(module, name)
     globals()[name] = value
     return value
