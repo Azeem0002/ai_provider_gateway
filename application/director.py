@@ -131,10 +131,10 @@ def request_ai_capability(
     cache: CacheAdapter | None = None,
 ) -> str:
     """Call the configured OpenAI-compatible provider or the consumer fallback."""
-    from ..adapters.ai_adapter import provider_api_key, provider_base_url, provider_name
+    from ..adapters.ai_adapter import get_provider_api_key, get_provider_base_url, get_provider_name
 
-    mode = provider_name()
-    if mode not in {"openai", "openai_compatible", "auto"} or not provider_api_key():
+    mode = get_provider_name()
+    if mode not in {"openai", "openai_compatible", "auto"} or not get_provider_api_key():
         return local_fallback()
 
     def call(configured_request: CapabilityRequest) -> str:
@@ -150,7 +150,7 @@ def request_ai_capability(
         if not model:
             raise ProviderConfigurationError("PROJECT_AI_MODEL is required for AI generation")
         try:
-            client = OpenAI(api_key=provider_api_key(), base_url=provider_base_url())
+            client = OpenAI(api_key=get_provider_api_key(), base_url=get_provider_base_url())
             response = client.responses.create(model=model, input=configured_request.prompt)
         except OpenAIError as error:
             raise ProviderCallError("AI provider request failed") from error
@@ -176,6 +176,6 @@ def request_ai_capability(
     )
 
 
-def quota_used(provider: str = "primary") -> int:
+def get_quota_used(provider: str = "primary") -> int:
     """Return the configured backend's observed provider request count."""
     return _quota_monitor.used(provider)
