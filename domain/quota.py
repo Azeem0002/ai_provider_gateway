@@ -21,6 +21,7 @@ class QuotaExceeded(RuntimeError):
     """Raised when a provider's configured usage budget is exhausted."""
 
 
+# SECURITY TYPE: provider-abuse and spend-rate control; this is process-local, not user authorization.
 class SlidingWindowRateLimiter:
     """Thread-safe, process-local rolling-window limiter for development."""
 

@@ -52,6 +52,8 @@ def _create_reliability_controls():
 _rate_limiter, _quota_monitor = _create_reliability_controls()
 
 
+# SECURITY TYPE: quota/rate enforcement. This controls provider spend and
+# request volume; consumer authorization and capability permissions stay upstream.
 def request_capability(
     request: CapabilityRequest,
     *,

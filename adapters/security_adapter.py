@@ -17,21 +17,58 @@ Layers touched:
 from __future__ import annotations
 
 import re
-from collections import defaultdict, deque
+import hashlib
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Any
 from .settings_adapter import get_gateway_settings
 
-_SECRET_FIELDS = {"password", "token", "access_token", "refresh_token", "api_key", "secret"}
+_SECRET_FIELDS = {
+    "password", "passwd", "token", "accesstoken", "refreshtoken", "idtoken",
+    "apikey", "clientsecret", "webhooksecret", "signingsecret", "secret",
+    "authorization", "cookie", "setcookie", "privatekey", "recoveryphrase",
+}
+_MAX_LOCAL_RATE_LIMIT_IDENTITIES = 10_000
 
 
+# SECURITY TYPE: recursive credential redaction for diagnostic payloads.
 # REUSABLE IN STANDALONE — copy unchanged; secret-safe logging is generic infrastructure.
 def redact_secrets(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return logging-safe data without exposing credential-like fields."""
-    # Build a new mapping so callers retain their original request data while
-    # logs replace known secret fields. This is intentionally a shallow guard:
-    # callers must not put nested credentials into general-purpose log payloads.
-    return {key: ("[REDACTED]" if key.casefold() in _SECRET_FIELDS else value) for key, value in payload.items()}
+    """Return a copy with common credential fields redacted at every nesting level."""
+    def clean(value: Any, ancestors: frozenset[int], depth: int) -> Any:
+        if depth > 32:
+            return "[REDACTED: nesting limit]"
+        if isinstance(value, dict):
+            identity = id(value)
+            if identity in ancestors:
+                return "[REDACTED: recursive value]"
+            nested_ancestors = ancestors | {identity}
+            cleaned: dict[Any, Any] = {}
+            for key, item in value.items():
+                normalized_key = "".join(character for character in str(key).casefold() if character.isalnum())
+                cleaned[key] = (
+                    "[REDACTED]" if normalized_key in _SECRET_FIELDS
+                    else clean(item, nested_ancestors, depth + 1)
+                )
+            return cleaned
+        if isinstance(value, list):
+            identity = id(value)
+            if identity in ancestors:
+                return "[REDACTED: recursive value]"
+            nested_ancestors = ancestors | {identity}
+            return [clean(item, nested_ancestors, depth + 1) for item in value]
+        if isinstance(value, tuple):
+            identity = id(value)
+            if identity in ancestors:
+                return "[REDACTED: recursive value]"
+            nested_ancestors = ancestors | {identity}
+            return tuple(clean(item, nested_ancestors, depth + 1) for item in value)
+        return value
+
+    # SECURITY TYPE: recursive secret removal for nested log payloads. This
+    # is defense-in-depth; callers must still avoid logging sensitive content.
+    return clean(payload, frozenset(), 0)
 
 
 # REUSABLE IN STANDALONE — copy for HTTP/job tracing; omit only if the app has no request logging.
@@ -45,8 +82,14 @@ def require_request_id(value: str) -> str:
     return cleaned
 
 
+# SECURITY TYPE: request-abuse throttling with bounded local state or shared Redis counters.
 class SlidingWindowRateLimiter:
-    """Rate limiter that uses Redis automatically when production config enables it."""
+    """Rate limit requests without allowing attacker-chosen keys to grow memory.
+
+    Local mode is for development/single-process use. When its identity table is
+    full, a new identity is denied until stale buckets can be discarded. Redis
+    mode hashes identities so raw client addresses do not appear in key names.
+    """
 
     def __init__(self, limit: int, window_seconds: int) -> None:
         if limit <= 0 or window_seconds <= 0:
@@ -55,7 +98,8 @@ class SlidingWindowRateLimiter:
         self.window = timedelta(seconds=window_seconds)
         # Local memory makes tests and one-process development deterministic;
         # production must use Redis so workers share one attacker allowance.
-        self._attempts: dict[str, deque[datetime]] = defaultdict(deque)
+        self._attempts: dict[str, deque[datetime]] = {}
+        self._lock = Lock()
         self._redis_client = None
         # Choose the distributed store only when deployment explicitly enables
         # it, avoiding a Redis dependency for local single-process runs.
@@ -68,11 +112,17 @@ class SlidingWindowRateLimiter:
         # Branched flow:
         #   Redis configured? --yes--> shared fixed-window INCR -> within limit?
         #                    --no---> local rolling deque window -> within limit?
+        if not isinstance(identity, str) or not identity or len(identity) > 256:
+            return False
+        identity = identity.strip()
+        if not identity:
+            return False
+        identity_digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
         if self._redis_client is not None:
             # Redis INCR is atomic across API workers. This deliberately uses
             # fixed windows: it is simple, shared, and prevents each worker
             # from independently granting the same attacker a full allowance.
-            key = f"rate-limit:{self.window.total_seconds()}:{identity}"
+            key = f"rate-limit:{self.window.total_seconds()}:{identity_digest}"
             count = self._redis_client.incr(key)
             if count == 1:
                 self._redis_client.expire(key, int(self.window.total_seconds()))
@@ -80,17 +130,33 @@ class SlidingWindowRateLimiter:
         # Use timezone-aware UTC timestamps so expiry comparisons cannot fail
         # when machines have different local time zones.
         now = datetime.now(timezone.utc)
-        attempts = self._attempts[identity]
-        while attempts and now - attempts[0] >= self.window:
-            attempts.popleft()
-        if len(attempts) >= self.limit:
-            return False
-        attempts.append(now)
-        return True
+        with self._lock:
+            attempts = self._attempts.get(identity_digest)
+            if attempts is None:
+                if len(self._attempts) >= _MAX_LOCAL_RATE_LIMIT_IDENTITIES:
+                    # SECURITY TYPE: resource-exhaustion defense. Evict only
+                    # expired counters; if all identities are active, fail
+                    # closed for new identities rather than grow unbounded.
+                    expired = [
+                        key for key, bucket in self._attempts.items()
+                        if not bucket or now - bucket[-1] >= self.window
+                    ]
+                    for key in expired:
+                        del self._attempts[key]
+                    if len(self._attempts) >= _MAX_LOCAL_RATE_LIMIT_IDENTITIES:
+                        return False
+                attempts = self._attempts[identity_digest] = deque()
+            while attempts and now - attempts[0] >= self.window:
+                attempts.popleft()
+            if len(attempts) >= self.limit:
+                return False
+            attempts.append(now)
+            return True
 
 
 # REUSABLE IN STANDALONE — copy for a local FastAPI service; no multi-product
 # registry is involved, but configure trusted proxies before production use.
+# SECURITY TYPE: HTTP boundary rate limiting and emergency lockdown enforcement.
 def install_fastapi_security_middleware(app: Any, limiter: SlidingWindowRateLimiter) -> None:
     """Install a bounded request limiter at the HTTP trust boundary.
 

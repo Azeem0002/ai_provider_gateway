@@ -14,6 +14,8 @@ def provider_name() -> str:
     return (settings.ai_provider or settings.legacy_ai_provider or "deterministic").strip().lower()
 
 
+# SECURITY TYPE: secret handling. Read provider credentials only at the adapter
+# boundary; do not place the returned value in logs, result DTOs, or cache keys.
 def provider_api_key() -> str:
     """Read the shared provider key, with the conventional OpenAI fallback."""
     settings = get_gateway_settings()
@@ -46,6 +48,8 @@ def build_provider_payload(prompt: str, *, metadata: dict[str, Any] | None = Non
     }
 
 
+# SECURITY TYPE: outbound data boundary and response allow-listing. Callers must
+# authorize the operation and minimize sensitive text before sending it here.
 def classify_allowed_text(
     *, text: str, labels: tuple[str, ...], instruction: str, model: str
 ) -> str | None:
