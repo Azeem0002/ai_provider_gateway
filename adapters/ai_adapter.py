@@ -8,7 +8,7 @@ from typing import Any
 from .settings_adapter import get_gateway_settings
 
 
-def provider_name() -> str:
+def get_provider_name() -> str:
     """Return the configured provider mode, retaining the legacy setting fallback."""
     settings = get_gateway_settings()
     return (settings.ai_provider or settings.legacy_ai_provider or "deterministic").strip().lower()
@@ -16,13 +16,13 @@ def provider_name() -> str:
 
 # SECURITY TYPE: secret handling. Read provider credentials only at the adapter
 # boundary; do not place the returned value in logs, result DTOs, or cache keys.
-def provider_api_key() -> str:
+def get_provider_api_key() -> str:
     """Read the shared provider key, with the conventional OpenAI fallback."""
     settings = get_gateway_settings()
     return (settings.ai_api_key or settings.openai_api_key).strip()
 
 
-def provider_base_url() -> str | None:
+def get_provider_base_url() -> str | None:
     """Return an optional OpenAI-compatible endpoint URL without a trailing slash."""
     value = get_gateway_settings().ai_base_url.strip().rstrip("/")
     return value or None
@@ -30,12 +30,12 @@ def provider_base_url() -> str | None:
 
 def is_provider_ready() -> bool:
     """Return whether a non-deterministic provider has credentials configured."""
-    return bool(provider_api_key()) and provider_name() != "deterministic"
+    return bool(get_provider_api_key()) and get_provider_name() != "deterministic"
 
 
 def select_ai_provider() -> str:
     """Return the configured provider mode."""
-    return provider_name()
+    return get_provider_name()
 
 
 def build_provider_payload(prompt: str, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -59,9 +59,9 @@ def classify_allowed_text(
     its own deterministic fallback. Configuration/programming errors are not
     silently converted into provider results.
     """
-    if provider_name() not in {"openai", "openai_compatible", "auto"}:
+    if get_provider_name() not in {"openai", "openai_compatible", "auto"}:
         return None
-    api_key = provider_api_key()
+    api_key = get_provider_api_key()
     if not api_key or not text.strip() or not labels or not model.strip():
         return None
 
@@ -71,7 +71,7 @@ def classify_allowed_text(
         raise RuntimeError("Install the openai extra to use classify_allowed_text") from error
 
     try:
-        client = OpenAI(api_key=api_key, base_url=provider_base_url())
+        client = OpenAI(api_key=api_key, base_url=get_provider_base_url())
         response = client.responses.create(
             model=model,
             input=(
