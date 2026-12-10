@@ -92,7 +92,7 @@ class RedisIdempotencyStore:
         self.ttl_seconds = ttl_seconds
 
     @staticmethod
-    def _key(operation: str, key: str) -> str:
+    def _build_key(operation: str, key: str) -> str:
         if not operation.strip() or not key.strip():
             raise ValueError("operation and idempotency key are required")
         digest = hashlib.sha256(f"{operation}:{key}".encode("utf-8")).hexdigest()
@@ -100,7 +100,7 @@ class RedisIdempotencyStore:
 
     def get(self, operation: str, key: str) -> Any | None:
         from .idempotency_adapter import IdempotencyRecord
-        raw = self.client.get(self._key(operation, key))
+        raw = self.client.get(self._build_key(operation, key))
         if raw is None:
             return None
         data = json.loads(raw)
@@ -113,12 +113,12 @@ class RedisIdempotencyStore:
         if not owner_token.strip():
             raise ValueError("owner_token is required")
         value = json.dumps({"operation": operation, "status": "in_progress", "owner_token": owner_token})
-        return bool(self.client.set(self._key(operation, key), value, ex=self.ttl_seconds, nx=True))
+        return bool(self.client.set(self._build_key(operation, key), value, ex=self.ttl_seconds, nx=True))
 
     def complete(self, operation: str, key: str, owner_token: str, response: Any) -> Any:
         from .idempotency_adapter import IdempotencyRecord
         saved = self.client.eval(
-            self._COMPLETE_SCRIPT, 1, self._key(operation, key), owner_token,
+            self._COMPLETE_SCRIPT, 1, self._build_key(operation, key), owner_token,
             operation, json.dumps(response), self.ttl_seconds,
         )
         if not saved:
@@ -126,13 +126,13 @@ class RedisIdempotencyStore:
         return IdempotencyRecord(operation=operation, response=response)
 
     def release(self, operation: str, key: str, owner_token: str) -> bool:
-        return bool(self.client.eval(self._RELEASE_SCRIPT, 1, self._key(operation, key), owner_token))
+        return bool(self.client.eval(self._RELEASE_SCRIPT, 1, self._build_key(operation, key), owner_token))
 
     def save(self, operation: str, key: str, response: Any) -> Any:
         from .idempotency_adapter import IdempotencyRecord
         record = IdempotencyRecord(operation=operation, response=response)
         saved = self.client.set(
-            self._key(operation, key),
+            self._build_key(operation, key),
             json.dumps({"operation": operation, "status": "completed", "response": response}),
             ex=self.ttl_seconds, nx=True,
         )
@@ -181,26 +181,26 @@ class RedisQuotaMonitor:
         self.client = client or create_redis_client()
 
     @staticmethod
-    def _key(provider: str) -> str:
+    def _build_key(provider: str) -> str:
         return f"ai-quota:{hashlib.sha256(provider.encode()).hexdigest()}"
 
     def record(self, provider: str, amount: int = 1, *, limit: int | None = None) -> int:
         if amount < 0 or (limit is not None and limit < 1):
             raise ValueError("amount must be non-negative and limit must be positive")
         result = int(self.client.eval(
-            self._RECORD_SCRIPT, 1, self._key(provider), amount, limit or ""
+            self._RECORD_SCRIPT, 1, self._build_key(provider), amount, limit or ""
         ))
         if result < 0:
             raise QuotaExceeded(f"usage quota exceeded for provider {provider}")
         return result
 
-    def used(self, provider: str) -> int:
-        return int(self.client.get(self._key(provider)) or 0)
+    def get_used(self, provider: str) -> int:
+        return int(self.client.get(self._build_key(provider)) or 0)
 
-    def remaining(self, provider: str, limit: int) -> int:
+    def get_remaining(self, provider: str, limit: int) -> int:
         if limit < 0:
             raise ValueError("limit cannot be negative")
-        return max(0, limit - self.used(provider))
+        return max(0, limit - self.get_used(provider))
 
     def reset(self, provider: str) -> None:
-        self.client.delete(self._key(provider))
+        self.client.delete(self._build_key(provider))
