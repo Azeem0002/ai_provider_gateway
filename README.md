@@ -83,6 +83,7 @@ uv sync --project ai_provider_gateway --extra celery
 
 - Without Redis, rate limits and usage counters are process-local and suitable only for single-process development/testing.
 - With Redis, rate increments are atomic and shared by workers. The Redis implementation uses a fixed-duration window; it is not a true rolling sliding window.
+- Each HTTP rate-limit policy must use a distinct `policy_name`; Redis counters use separate namespaced keys and atomically initialize their expiry.
 - Redis quota accounting is shared and supports an optional atomic hard limit through `CapabilityRequest.quota_limit`.
 - Quota counters are cumulative until explicitly reset. They do not currently implement daily/monthly billing periods; consumers must define and schedule any required reset/window policy.
 

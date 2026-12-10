@@ -30,6 +30,25 @@ _SECRET_FIELDS = {
     "authorization", "cookie", "setcookie", "privatekey", "recoveryphrase",
 }
 _MAX_LOCAL_RATE_LIMIT_IDENTITIES = 10_000
+_RATE_LIMIT_INCREMENT_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return count
+"""
+
+
+# SECURITY TYPE: atomic Redis counter initialization and expiry.
+def _redis_increment_with_expiry(client: Any, key: str, window_seconds: int) -> int:
+    """Increment a distributed counter and set its TTL atomically when supported."""
+    evaluator = getattr(client, "eval", None)
+    if callable(evaluator):
+        return int(evaluator(_RATE_LIMIT_INCREMENT_SCRIPT, 1, key, window_seconds))
+    # Minimal injected counter doubles used by local contract tests may expose
+    # only incr/expire. The production Redis client created below supports EVAL.
+    count = int(client.incr(key))
+    if count == 1:
+        client.expire(key, window_seconds)
+    return count
 
 
 # SECURITY TYPE: recursive credential redaction for diagnostic payloads.
@@ -91,11 +110,15 @@ class SlidingWindowRateLimiter:
     mode hashes identities so raw client addresses do not appear in key names.
     """
 
-    def __init__(self, limit: int, window_seconds: int) -> None:
+    def __init__(self, limit: int, window_seconds: int, *, policy_name: str = "default") -> None:
         if limit <= 0 or window_seconds <= 0:
             raise ValueError("limit and window_seconds must be greater than zero")
+        if not isinstance(policy_name, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", policy_name):
+            raise ValueError("policy_name must be 1-64 safe identifier characters")
         self.limit = limit
         self.window = timedelta(seconds=window_seconds)
+        self.policy_name = policy_name
+        self._policy_digest = hashlib.sha256(policy_name.encode("utf-8")).hexdigest()[:16]
         # Local memory makes tests and one-process development deterministic;
         # production must use Redis so workers share one attacker allowance.
         self._attempts: dict[str, deque[datetime]] = {}
@@ -122,10 +145,10 @@ class SlidingWindowRateLimiter:
             # Redis INCR is atomic across API workers. This deliberately uses
             # fixed windows: it is simple, shared, and prevents each worker
             # from independently granting the same attacker a full allowance.
-            key = f"rate-limit:{self.window.total_seconds()}:{identity_digest}"
-            count = self._redis_client.incr(key)
-            if count == 1:
-                self._redis_client.expire(key, int(self.window.total_seconds()))
+            key = f"rate-limit:{self._policy_digest}:{self.window.total_seconds()}:{identity_digest}"
+            count = _redis_increment_with_expiry(
+                self._redis_client, key, int(self.window.total_seconds())
+            )
             return count <= self.limit
         # Use timezone-aware UTC timestamps so expiry comparisons cannot fail
         # when machines have different local time zones.
@@ -170,7 +193,11 @@ def install_fastapi_security_middleware(app: Any, limiter: SlidingWindowRateLimi
     # Authentication routes get the stricter of ten requests or the product's
     # normal limit, limiting password/Google-token guessing without changing
     # application authorization rules.
-    auth_limiter = SlidingWindowRateLimiter(limit=min(10, limiter.limit), window_seconds=limiter.window.seconds)
+    auth_limiter = SlidingWindowRateLimiter(
+        limit=min(10, limiter.limit),
+        window_seconds=limiter.window.seconds,
+        policy_name=f"{limiter._policy_digest}:auth",
+    )
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):

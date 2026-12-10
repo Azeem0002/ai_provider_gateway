@@ -34,6 +34,12 @@ def test_queue_security_and_observability_contracts() -> None:
     queue.publish(DomainEvent("lead.created", {"id": "1"}, "event-1"))
     assert queue.receive().name == "lead.created"
     assert redact_secrets({"token": "secret", "name": "safe"})["token"] == "[REDACTED]"
+    nested: dict = {"profile": {"authorization": "Bearer secret", "safe": "visible"}}
+    nested["self"] = nested
+    redacted = redact_secrets(nested)
+    assert redacted["profile"]["authorization"] == "[REDACTED]"
+    assert redacted["profile"]["safe"] == "visible"
+    assert redacted["self"] == "[REDACTED: recursive value]"
     assert require_request_id("request-1") == "request-1"
 
     limiter = SlidingWindowRateLimiter(limit=1, window_seconds=60)
@@ -44,26 +50,74 @@ def test_queue_security_and_observability_contracts() -> None:
 
 
 def test_rate_limiter_uses_one_shared_redis_counter_when_configured() -> None:
-    """Multiple API workers must consult the same production rate-limit state."""
+    """The production path uses an atomic Redis increment-with-expiry script."""
     class FakeRedis:
         def __init__(self) -> None:
             self.counts: dict[str, int] = {}
             self.expirations: dict[str, int] = {}
+            self.scripts: list[str] = []
 
-        def incr(self, key: str) -> int:
+        def eval(self, script: str, key_count: int, key: str, seconds: int) -> int:
+            assert key_count == 1
+            self.scripts.append(script)
             self.counts[key] = self.counts.get(key, 0) + 1
+            if self.counts[key] == 1:
+                self.expirations[key] = seconds
             return self.counts[key]
 
-        def expire(self, key: str, seconds: int) -> None:
-            self.expirations[key] = seconds
-
-    limiter = SlidingWindowRateLimiter(limit=1, window_seconds=60)
+    limiter = SlidingWindowRateLimiter(limit=1, window_seconds=60, policy_name="test:shared")
     fake_redis = FakeRedis()
     limiter._redis_client = fake_redis
 
     assert limiter.allow("user-1")
     assert not limiter.allow("user-1")
     assert fake_redis.expirations
+    assert len(fake_redis.scripts) == 2
+    assert "redis.call('INCR'" in fake_redis.scripts[0]
+    assert "redis.call('EXPIRE'" in fake_redis.scripts[0]
+
+
+def test_rate_limiter_bounds_local_identity_tracking(monkeypatch) -> None:
+    from ai_provider_gateway.adapters import security_adapter
+
+    monkeypatch.delenv("PROJECT_REDIS_URL", raising=False)
+    monkeypatch.setattr(security_adapter, "_MAX_LOCAL_RATE_LIMIT_IDENTITIES", 1)
+    limiter = SlidingWindowRateLimiter(limit=10, window_seconds=60)
+
+    assert limiter.allow("client-one")
+    assert not limiter.allow("client-two")
+    assert len(limiter._attempts) == 1
+
+
+@pytest.mark.parametrize("value", ["", "bad\nrequest", "white space", "x" * 129])
+def test_request_id_rejects_empty_oversized_or_log_unsafe_values(value: str) -> None:
+    with pytest.raises(ValueError):
+        require_request_id(value)
+
+
+def test_redis_rate_limit_policies_do_not_share_counters() -> None:
+    class FakeRedis:
+        def __init__(self) -> None:
+            self.counts: dict[str, int] = {}
+
+        def eval(self, script: str, key_count: int, key: str, seconds: int) -> int:
+            del script, key_count, seconds
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return self.counts[key]
+
+    redis = FakeRedis()
+    general = SlidingWindowRateLimiter(limit=2, window_seconds=60, policy_name="service:general")
+    auth = SlidingWindowRateLimiter(limit=1, window_seconds=60, policy_name="service:auth")
+    second_worker = SlidingWindowRateLimiter(limit=2, window_seconds=60, policy_name="service:general")
+    general._redis_client = auth._redis_client = second_worker._redis_client = redis
+
+    assert general.allow("192.0.2.1")
+    assert auth.allow("192.0.2.1")
+    assert second_worker.allow("192.0.2.1")
+    assert not general.allow("192.0.2.1")
+    assert not second_worker.allow("192.0.2.1")
+    assert not auth.allow("192.0.2.1")
+    assert len(redis.counts) == 2
 
 
 def test_emergency_lockdown_is_explicit_and_keeps_only_health_available(monkeypatch) -> None:
